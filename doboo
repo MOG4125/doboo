@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""doboo
+
+Command-line tool named 'doboo' to search for people by name across GitHub, Wikipedia, and Wikidata.
+
+Examples:
+    ./doboo "Ada Lovelace"
+    python doboo "John" --max 50 --no-wikidata
+
+"""
+import argparse
+import os
+import sys
+import requests
+import time
+from urllib.parse import quote_plus
+
+DEFAULT_MAX = 20
+
+
+def search_github(name, max_results=10, token=None):
+    results = []
+    headers = {
+        "Accept": "application/vnd.github.v3+json"
+    }
+    if token:
+        headers["Authorization"] = f"token {token}"
+    # Search users by full name
+    q = quote_plus(f"{name} in:fullname")
+    url = f"https://api.github.com/search/users?q={q}&per_page={max_results}"
+    try:
+        r = requests.get(url, headers=headers, timeout=10)
+        r.raise_for_status()
+        data = r.json()
+        items = data.get("items", [])
+        for it in items:
+            user_url = it.get("html_url")
+            login = it.get("login")
+            details = None
+            try:
+                dr = requests.get(f"https://api.github.com/users/{login}", headers=headers, timeout=10)
+                if dr.status_code == 200:
+                    details = dr.json()
+            except Exception:
+                details = None
+            title = details.get("name") if details and details.get("name") else login
+            desc = (details.get("bio") if details and details.get("bio") else "GitHub user")
+            results.append({
+                "title": title,
+                "description": desc,
+                "url": user_url,
+                "source": "GitHub",
+            })
+            if len(results) >= max_results:
+                break
+    except requests.HTTPError as e:
+        print(f"GitHub API error: {e}", file=sys.stderr)
+    except Exception as e:
+        print(f"GitHub search failed: {e}", file=sys.stderr)
+    return results
+
+
+def search_wikipedia(name, max_results=10):
+    results = []
+    url = "https://en.wikipedia.org/w/api.php"
+    params = {
+        "action": "query",
+        "list": "search",
+        "srsearch": name,
+        "format": "json",
+        "srlimit": max_results,
+    }
+    try:
+        r = requests.get(url, params=params, timeout=10)
+        r.raise_for_status()
+        data = r.json()
+        for item in data.get("query", {}).get("search", []):
+            title = item.get("title")
+            snippet = item.get("snippet", "").replace("<span class=\"searchmatch\">", "").replace("</span>", "")
+            page_url = f"https://en.wikipedia.org/wiki/{quote_plus(title.replace(' ', '_'))}"
+            results.append({
+                "title": title,
+                "description": snippet,
+                "url": page_url,
+                "source": "Wikipedia",
+            })
+    except Exception as e:
+        print(f"Wikipedia search failed: {e}", file=sys.stderr)
+    return results
+
+
+def search_wikidata(name, max_results=10):
+    results = []
+    url = "https://www.wikidata.org/w/api.php"
+    params = {
+        "action": "wbsearchentities",
+        "search": name,
+        "language": "en",
+        "format": "json",
+        "limit": max_results,
+        "type": "item",
+    }
+    try:
+        r = requests.get(url, params=params, timeout=10)
+        r.raise_for_status()
+        data = r.json()
+        for item in data.get("search", []):
+            title = item.get("label") or item.get("display") or item.get("id")
+            desc = item.get("description") or ""
+            entity_id = item.get("id")
+            page_url = f"https://www.wikidata.org/wiki/{entity_id}"
+            results.append({
+                "title": title,
+                "description": desc,
+                "url": page_url,
+                "source": "Wikidata",
+            })
+    except Exception as e:
+        print(f"Wikidata search failed: {e}", file=sys.stderr)
+    return results
+
+
+def dedupe_results(results):
+    seen = set()
+    out = []
+    for r in results:
+        key = (r.get("url") or r.get("title") or r.get("description"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+def format_results(results):
+    lines = []
+    for i, r in enumerate(results, start=1):
+        title = r.get("title")
+        desc = r.get("description")
+        src = r.get("source")
+        url = r.get("url")
+        lines.append(f"{i}. {title} ({src})\n   {desc}\n   {url}")
+    return "\n\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="doboo", description="doboo — search for people by name across public sources and list results.")
+    ap.add_argument("name", help="Name to search for (first, middle, last, or full name)")
+    ap.add_argument("--max", type=int, default=DEFAULT_MAX, help="Max results per source (default %(default)s)")
+    ap.add_argument("--no-github", action="store_true", help="Disable GitHub search")
+    ap.add_argument("--no-wikipedia", action="store_true", help="Disable Wikipedia search")
+    ap.add_argument("--no-wikidata", action="store_true", help="Disable Wikidata search")
+    args = ap.parse_args()
+
+    name = args.name
+    maxv = args.max
+    results = []
+
+    token = os.environ.get("GITHUB_TOKEN")
+
+    if not args.no_github:
+        print("Searching GitHub...")
+        results.extend(search_github(name, max_results=min(maxv, 50), token=token))
+        time.sleep(0.1)
+    if not args.no_wikipedia:
+        print("Searching Wikipedia...")
+        results.extend(search_wikipedia(name, max_results=maxv))
+        time.sleep(0.1)
+    if not args.no_wikidata:
+        print("Searching Wikidata...")
+        results.extend(search_wikidata(name, max_results=maxv))
+        time.sleep(0.1)
+
+    results = dedupe_results(results)
+
+    if not results:
+        print("No results found.")
+        return
+
+    print("\nFound %d unique results:\n" % len(results))
+    print(format_results(results))
+
+
+if __name__ == "__main__":
+    main()
